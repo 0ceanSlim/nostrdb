@@ -227,6 +227,35 @@ static int prot_queue_pop_all(struct prot_queue *q, void *dest, int max_items) {
 	return items_to_pop;
 }
 
+/*
+ * grain fork: prot_queue_pop_all, but it waits at most timeout_ms for an
+ * item, and returns 0 if none came. A spurious wakeup can return 0 early.
+ */
+static int prot_queue_pop_all_timeout(struct prot_queue *q, void *dest,
+				      int max_items, int timeout_ms) {
+	pthread_mutex_lock(&q->mutex);
+
+	if (q->count == 0)
+		ndb_cond_timedwait_ms(&q->cond, &q->mutex, timeout_ms);
+
+	if (q->count == 0) {
+		pthread_mutex_unlock(&q->mutex);
+		return 0;
+	}
+
+	int items_until_end = (q->buflen - q->head * q->elem_size) / q->elem_size;
+	int items_to_pop = min(q->count, max_items);
+	items_to_pop = min(items_to_pop, items_until_end);
+
+	memcpy(dest, &q->buf[q->head * q->elem_size], items_to_pop * q->elem_size);
+	q->head = (q->head + items_to_pop) % prot_queue_capacity(q);
+	q->count -= items_to_pop;
+
+	pthread_mutex_unlock(&q->mutex);
+
+	return items_to_pop;
+}
+
 /* 
  * Pop an element from the queue. Blocks if the queue is empty.
  * Params:

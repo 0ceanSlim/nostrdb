@@ -266,8 +266,19 @@ enum ndb_writer_msgtype {
 
 // keys used for storing data in the NDB metadata database (NDB_DB_NDB_META)
 enum ndb_meta_key {
-	NDB_META_KEY_VERSION = 1
+	NDB_META_KEY_VERSION = 1,
+	// grain fork: with NDB_FLAG_DEFER_FULLTEXT, the highest note key whose
+	// text has been indexed
+	NDB_META_KEY_FULLTEXT_WATERMARK = 2,
 };
+
+// grain fork: deferred fulltext indexing. Text for notes written since the
+// last pass is indexed once this many notes are waiting, or the oldest has
+// waited this long, or the writer is shutting down. One pass covers at most
+// NDB_FULLTEXT_PASS_MAX notes; the rest wait for the next.
+#define NDB_FULLTEXT_DEFER_MS   100
+#define NDB_FULLTEXT_DEFER_MAX  1024
+#define NDB_FULLTEXT_PASS_MAX   4096
 
 struct ndb_json_parser {
 	const char *json;
@@ -287,6 +298,9 @@ struct ndb_lmdb {
 	// because every txn reaches its lmdb, so the writer and the delete
 	// path read the same set.
 	struct ndb_fulltext_kinds fulltext_kinds;
+	// grain fork: NDB_META_KEY_FULLTEXT_WATERMARK as the writer last
+	// committed it. Read and written only on the writer thread.
+	uint64_t fulltext_watermark;
 };
 
 /**
@@ -7369,8 +7383,13 @@ static uint64_t ndb_write_note(secp256k1_context *secp,
 
 	// fulltext index the kinds the operator asked for (default: text and
 	// longform notes)
+	// grain fork: with NDB_FLAG_DEFER_FULLTEXT a later pass indexes every
+	// note above the watermark, so only a key at or below it (a reused key,
+	// or an overwrite) is indexed here.
 	if (ndb_kind_is_fulltext(txn->lmdb, kind) &&
-	    !ndb_flag_set(ndb_flags, NDB_FLAG_NO_FULLTEXT)) {
+	    !ndb_flag_set(ndb_flags, NDB_FLAG_NO_FULLTEXT) &&
+	    (!ndb_flag_set(ndb_flags, NDB_FLAG_DEFER_FULLTEXT) ||
+	     note_key <= txn->lmdb->fulltext_watermark)) {
 		if (!ndb_write_note_fulltext_index(txn, note->note, note_key))
 			return 0;
 	}
@@ -8551,6 +8570,115 @@ static void ndb_writer_bump_commit(struct ndb_writer *writer)
 	pthread_mutex_unlock(&writer->commit_lock);
 }
 
+// grain fork: read the fulltext watermark. Returns 0 if none is stored.
+static int ndb_get_fulltext_watermark(struct ndb_txn *txn, uint64_t *wm)
+{
+	MDB_val k, v;
+	uint64_t key = NDB_META_KEY_FULLTEXT_WATERMARK;
+
+	k.mv_data = &key;
+	k.mv_size = sizeof(key);
+	if (mdb_get(txn->mdb_txn, txn->lmdb->dbs[NDB_DB_NDB_META], &k, &v))
+		return 0;
+	if (v.mv_size != sizeof(uint64_t))
+		return 0;
+	memcpy(wm, v.mv_data, sizeof(*wm));
+	return 1;
+}
+
+static int ndb_put_fulltext_watermark(struct ndb_txn *txn, uint64_t wm)
+{
+	MDB_val k, v;
+	uint64_t key = NDB_META_KEY_FULLTEXT_WATERMARK;
+	int rc;
+
+	k.mv_data = &key;
+	k.mv_size = sizeof(key);
+	v.mv_data = &wm;
+	v.mv_size = sizeof(wm);
+	if ((rc = mdb_put(txn->mdb_txn, txn->lmdb->dbs[NDB_DB_NDB_META], &k, &v, 0))) {
+		ndb_write_failed();
+		return 0;
+	}
+	return 1;
+}
+
+// grain fork: index the text of the notes written since the last pass, the
+// ones with keys above the watermark, in their own write txn, and move the
+// watermark past them. Because the watermark is stored with the rows, a crash
+// can't leave a note unindexed: the next pass, at the latest the one the
+// writer runs when it starts, picks it up. A database without a watermark
+// was indexed as it was written, so the watermark starts at its last note.
+//
+// Returns 1 when notes above the watermark remain for another pass.
+static int ndb_writer_index_fulltext(struct ndb_writer *writer)
+{
+	struct ndb_txn txn;
+	struct ndb_note *note;
+	MDB_cursor *cur;
+	MDB_val k, v;
+	uint64_t wm, key, last;
+	int rc, n, more;
+
+	ndb_txn_from_mdb(&txn, writer->lmdb, NULL);
+	if ((rc = mdb_txn_begin(writer->lmdb->env, NULL, 0, (MDB_txn **)&txn.mdb_txn))) {
+		ndb_write_failed();
+		return 0;
+	}
+
+	if (!ndb_get_fulltext_watermark(&txn, &wm)) {
+		wm = ndb_get_last_key(txn.mdb_txn, writer->lmdb->dbs[NDB_DB_NOTE]);
+		if (!ndb_put_fulltext_watermark(&txn, wm) ||
+		    mdb_txn_commit(txn.mdb_txn)) {
+			mdb_txn_abort(txn.mdb_txn);
+			return 0;
+		}
+		writer->lmdb->fulltext_watermark = wm;
+		return 0;
+	}
+	writer->lmdb->fulltext_watermark = wm;
+
+	if ((rc = mdb_cursor_open(txn.mdb_txn, writer->lmdb->dbs[NDB_DB_NOTE], &cur))) {
+		mdb_txn_abort(txn.mdb_txn);
+		return 0;
+	}
+
+	key = wm + 1;
+	k.mv_data = &key;
+	k.mv_size = sizeof(key);
+	last = wm;
+	n = 0;
+	rc = mdb_cursor_get(cur, &k, &v, MDB_SET_RANGE);
+	while (rc == 0 && n < NDB_FULLTEXT_PASS_MAX) {
+		memcpy(&key, k.mv_data, sizeof(key));
+		note = (struct ndb_note *)v.mv_data;
+		if (ndb_kind_is_fulltext(writer->lmdb, ndb_note_kind(note)))
+			ndb_write_note_fulltext_index(&txn, note, key);
+		last = key;
+		n++;
+		rc = mdb_cursor_get(cur, &k, &v, MDB_NEXT);
+	}
+	more = (rc == 0);
+	mdb_cursor_close(cur);
+
+	if (last == wm) {
+		mdb_txn_abort(txn.mdb_txn);
+		return 0;
+	}
+
+	if (!ndb_put_fulltext_watermark(&txn, last)) {
+		mdb_txn_abort(txn.mdb_txn);
+		return 0;
+	}
+	if ((rc = mdb_txn_commit(txn.mdb_txn))) {
+		fprintf(stderr, "writer thread fulltext commit failed: %s\n", mdb_strerror(rc));
+		ndb_write_failed();
+		return 0;
+	}
+	writer->lmdb->fulltext_watermark = last;
+	return more;
+}
+
 static void *ndb_writer_thread(void *data)
 {
 	ndb_debug("started writer thread\n");
@@ -8570,12 +8698,44 @@ static void *ndb_writer_thread(void *data)
 	MDB_txn *mdb_txn = NULL;
 	ndb_txn_from_mdb(&txn, writer->lmdb, mdb_txn);
 
+	// grain fork: deferred fulltext. ft_pending counts notes written since
+	// the last pass, ft_since is when the first of them was. The first pass
+	// catches up on anything a crash left unindexed.
+	int defer_ft = ndb_flag_set(writer->ndb_flags, NDB_FLAG_DEFER_FULLTEXT) &&
+		       !ndb_flag_set(writer->ndb_flags, NDB_FLAG_NO_FULLTEXT);
+	int ft_pending = 0;
+	uint64_t ft_since = 0, ft_now;
+	if (defer_ft && ndb_writer_index_fulltext(writer)) {
+		ft_pending = 1;
+		ft_since = ndb_now_ms() - NDB_FULLTEXT_DEFER_MS;
+	}
+
 	done = 0;
 	while (!done) {
 		txn.mdb_txn = NULL;
 		num_notes = 0;
-		ndb_debug("writer waiting for items\n");
-		popped = prot_queue_pop_all(&writer->inbox, msgs, THREAD_QUEUE_BATCH);
+
+		if (ft_pending) {
+			ft_now = ndb_now_ms();
+			if (ft_pending >= NDB_FULLTEXT_DEFER_MAX ||
+			    ft_now - ft_since >= NDB_FULLTEXT_DEFER_MS) {
+				if (ndb_writer_index_fulltext(writer)) {
+					ft_pending = 1;
+					ft_since = ft_now - NDB_FULLTEXT_DEFER_MS;
+				} else {
+					ft_pending = 0;
+				}
+				continue;
+			}
+			popped = prot_queue_pop_all_timeout(&writer->inbox, msgs,
+				THREAD_QUEUE_BATCH,
+				(int)(NDB_FULLTEXT_DEFER_MS - (ft_now - ft_since)));
+			if (popped == 0)
+				continue;
+		} else {
+			ndb_debug("writer waiting for items\n");
+			popped = prot_queue_pop_all(&writer->inbox, msgs, THREAD_QUEUE_BATCH);
+		}
 		ndb_debug("writer popped %d items\n", popped);
 
 		needs_commit = 0;
@@ -8721,12 +8881,21 @@ static void *ndb_writer_thread(void *data)
 							 written_notes,
 							 num_notes);
 				// update subscriptions
+				if (defer_ft && num_notes > 0) {
+					if (ft_pending == 0)
+						ft_since = ndb_now_ms();
+					ft_pending += num_notes;
+				}
 			}
 			ndb_writer_bump_commit(writer);
 		}
 
 		ndb_writer_free_msgs(msgs, popped);
 	}
+
+	// grain fork: leave nothing unindexed on a clean shutdown
+	while (ft_pending && ndb_writer_index_fulltext(writer))
+		;
 
 bail:
 	secp256k1_context_destroy(secp);

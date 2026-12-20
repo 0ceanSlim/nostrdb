@@ -26,6 +26,11 @@
 // grain fork: don't ingest the note embedded in a kind-6 repost's content.
 // A client cache wants it; a relay must store only what was published to it.
 #define NDB_FLAG_NO_REPOST_INGEST (1 << 5)
+// grain fork: commit notes without their fulltext rows and index their text
+// in a later batch. A one-at-a-time writer then doesn't wait on the text
+// index, and the text work for many notes shares one commit. Search lags
+// writes by up to NDB_FULLTEXT_DEFER_MS; see ndb_writer_index_fulltext.
+#define NDB_FLAG_DEFER_FULLTEXT   (1 << 6)
 
 //#define DEBUG 1
 

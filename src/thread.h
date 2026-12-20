@@ -40,6 +40,15 @@ typedef CONDITION_VARIABLE pthread_cond_t;
 #define pthread_cond_wait(cond, mutex) \
     (SleepConditionVariableCS(cond, mutex, INFINITE) ? 0 : ErrCode())
 
+// grain fork: a bounded wait, and a monotonic clock in milliseconds
+#define ndb_cond_timedwait_ms(cond, mutex, ms) \
+    (SleepConditionVariableCS(cond, mutex, (DWORD)(ms)) ? 0 : ErrCode())
+
+static inline uint64_t ndb_now_ms(void)
+{
+	return (uint64_t)GetTickCount64();
+}
+
 #define pthread_cond_broadcast(cond) \
     (WakeAllConditionVariable(cond), 0)
 
@@ -76,6 +85,33 @@ typedef CONDITION_VARIABLE pthread_cond_t;
 		rc = pthread_create(thr, &attr, start, arg);
 	pthread_attr_destroy(&attr);
 	return rc;
+  }
+
+  // grain fork: a bounded wait, and a monotonic clock in milliseconds
+  #include <time.h>
+  #include <stdint.h>
+
+  static inline int ndb_cond_timedwait_ms(pthread_cond_t *cond,
+					  pthread_mutex_t *mutex, int ms)
+  {
+	struct timespec ts;
+
+	clock_gettime(CLOCK_REALTIME, &ts);
+	ts.tv_sec += ms / 1000;
+	ts.tv_nsec += (long)(ms % 1000) * 1000000L;
+	if (ts.tv_nsec >= 1000000000L) {
+		ts.tv_sec++;
+		ts.tv_nsec -= 1000000000L;
+	}
+	return pthread_cond_timedwait(cond, mutex, &ts);
+  }
+
+  static inline uint64_t ndb_now_ms(void)
+  {
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
   }
 
   #define THREAD_CREATE(thr,start,arg)	ndb_thread_create(&(thr),start,arg)
