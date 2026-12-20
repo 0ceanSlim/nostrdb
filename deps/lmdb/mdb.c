@@ -41,6 +41,7 @@
 #ifdef _WIN32
 #include <malloc.h>
 #include <windows.h>
+#include <winioctl.h>	/* grain: FSCTL_SET_SPARSE */
 #include <wchar.h>				/* get wcscpy() */
 
 /** getpid() returns int; MinGW defines pid_t but MinGW64 typedefs it
@@ -4019,7 +4020,18 @@ mdb_env_map(MDB_env *env, void *addr)
 		/* Windows won't create mappings for zero length files.
 		 * and won't map more than the file size.
 		 * Just set the maxsize right now.
+		 *
+		 * grain: mark the file sparse first, so extending it to the
+		 * map size doesn't allocate the whole map on disk; it grows
+		 * as pages are written, as on POSIX. A filesystem without
+		 * sparse files (FAT) refuses, and the file is allocated in
+		 * full as before.
 		 */
+		if (!(flags & MDB_WRITEMAP)) {
+			DWORD unused;
+			DeviceIoControl(env->me_fd, FSCTL_SET_SPARSE, NULL, 0,
+				NULL, 0, &unused, NULL);
+		}
 		if (!(flags & MDB_WRITEMAP) && (SetFilePointer(env->me_fd, sizelo, &sizehi, 0) != (DWORD)sizelo
 			|| !SetEndOfFile(env->me_fd)
 			|| SetFilePointer(env->me_fd, 0, NULL, 0) != 0))
