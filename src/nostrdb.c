@@ -3472,6 +3472,16 @@ struct ndb_note *ndb_get_note_by_key(struct ndb_txn *txn, uint64_t key, size_t *
 	return ndb_lookup_by_key(txn, key, NDB_DB_NOTE, len);
 }
 
+static uint64_t ndb_get_last_key(MDB_txn *txn, MDB_dbi db);
+
+// The highest note key in use, or 0 for an empty database. Keys run from 1,
+// so walking 1..ndb_last_note_key with ndb_get_note_by_key visits every
+// stored note, deleted ones leaving gaps.
+uint64_t ndb_last_note_key(struct ndb_txn *txn)
+{
+	return ndb_get_last_key(txn->mdb_txn, txn->lmdb->dbs[NDB_DB_NOTE]);
+}
+
 void *ndb_get_profile_by_key(struct ndb_txn *txn, uint64_t key, size_t *len)
 {
 	return ndb_lookup_by_key(txn, key, NDB_DB_PROFILE, len);
