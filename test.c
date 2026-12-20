@@ -3252,13 +3252,13 @@ static void test_query_ordering()
 		assert(ndb_query(&txn, f, 1, results, ORDER_NOTES, &count));
 		assert(count > 0);
 
-		// until is exclusive in the index scan, as elsewhere here
+		// until is inclusive, as NIP-01 has it
 		prev = UINT64_MAX;
 		for (i = 0; i < count; i++) {
 			uint64_t at = ndb_note_created_at(results[i].note);
 			uint64_t kind = ndb_note_kind(results[i].note);
 
-			assert(at < (uint64_t)(ORDER_BASE_TIME + 39));
+			assert(at <= (uint64_t)(ORDER_BASE_TIME + 39));
 			assert(kind == 1 || kind == 7);
 			assert(at <= prev);
 			prev = at;
@@ -3295,12 +3295,12 @@ static void test_query_ordering()
 
 		assert(ndb_query(&txn, f, 1, results, ORDER_NOTES, &count));
 
-		// notes 35..39 inclusive, newest first. until is exclusive in
-		// the index scan, so 39 itself is not expected here
-		assert(count == 4);
+		// notes 35..39, both bounds inclusive as NIP-01 has them,
+		// newest first
+		assert(count == 5);
 		for (i = 0; i < count; i++)
 			assert(ndb_note_created_at(results[i].note) ==
-			       (uint64_t)(ORDER_BASE_TIME + 38 - i));
+			       (uint64_t)(ORDER_BASE_TIME + 39 - i));
 	}
 	ndb_filter_destroy(f);
 
