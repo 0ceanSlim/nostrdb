@@ -6550,6 +6550,22 @@ static int ndb_prefix_matches(struct ndb_text_search_result *result,
 	return 1;
 }
 
+// grain fork: is this packed index key's word the search word itself?
+static int ndb_text_search_key_is_word(MDB_val *k, struct ndb_word *search_word)
+{
+	struct ndb_text_search_result result;
+	struct cursor cur;
+
+	make_cursor(k->mv_data, (unsigned char *)k->mv_data + k->mv_size, &cur);
+	return ndb_unpack_text_search_key_noteid(&cur, &result.key.note_id) &&
+	       ndb_unpack_text_search_key_string(&cur, &result.key.str,
+						 &result.key.str_len) &&
+	       result.key.str_len == search_word->word_len &&
+	       prefix_count(result.key.str, result.key.str_len,
+			    search_word->word, search_word->word_len)
+		       == search_word->word_len;
+}
+
 // This is called when scanning the full text search index. Scanning stops
 // when we no longer have a prefix match for the word
 static int ndb_text_search_next_word(MDB_cursor *cursor, MDB_cursor_op op,
@@ -6579,6 +6595,18 @@ static int ndb_text_search_next_word(MDB_cursor *cursor, MDB_cursor_op op,
 			if (mdb_cursor_get(cursor, k, &v, MDB_PREV))
 				return 0;
 		} else {
+			return 0;
+		}
+	} else if (op == MDB_SET_RANGE && order_op == MDB_PREV && !last_result) {
+		// grain fork: the range lands past the newest note with this
+		// word, on the next longer word's oldest note. Start from the
+		// entry before it. If that one isn't the word, go back, so part
+		// of a word still finds a longer one.
+		if (mdb_cursor_get(cursor, k, &v, MDB_PREV)) {
+			if (mdb_cursor_get(cursor, k, &v, MDB_FIRST))
+				return 0;
+		} else if (!ndb_text_search_key_is_word(k, search_word) &&
+			   mdb_cursor_get(cursor, k, &v, MDB_NEXT)) {
 			return 0;
 		}
 	}
@@ -6837,16 +6865,6 @@ int ndb_text_search_with(struct ndb_txn *txn, const char *query,
 			// if we already matched a note in this phrase, make
 			// sure we're including the note id in the query
 			if (last_result) {
-				// we are narrowing down a search.
-				// if we already have this note id, just continue
-				for (i = 0; i < results->num_results; i++) {
-					if (results->results[i].key.note_id == last_result->key.note_id)
-						// we can't break here to
-						// leave the word loop so
-						// have to use a goto
-						goto cont;
-				}
-
 				if (!ndb_make_noted_text_search_key(
 					buffer, sizeof(buffer),
 					search_word->word_len,
@@ -6895,6 +6913,19 @@ int ndb_text_search_with(struct ndb_txn *txn, const char *query,
 					memcpy(saved_buf, k.mv_data, k.mv_size);
 					saved = saved_buf;
 					saved_size = k.mv_size;
+				}
+
+				// grain fork: a note has an index entry per
+				// mention of the word. If we already have this
+				// note, go on to the next root match. This ran
+				// only from the second word on, so one-word
+				// searches returned repeats.
+				for (i = 0; i < results->num_results; i++) {
+					if (results->results[i].key.note_id == candidate.key.note_id)
+						// we can't break here to
+						// leave the word loop so
+						// have to use a goto
+						goto cont;
 				}
 
 				// since we will be trying to match the same
