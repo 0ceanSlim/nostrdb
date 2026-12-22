@@ -6369,6 +6369,11 @@ static int ndb_write_word_to_index(struct ndb_txn *txn, const char *word,
 		return 0;
 	}
 
+	// grain fork: lmdb refuses a longer key. A word this long (a cashu
+	// token, base64) is skipped, not counted as a failed write.
+	if (keysize > mdb_env_get_maxkeysize(mdb_txn_env(txn->mdb_txn)))
+		return 0;
+
 	k.mv_data = buffer;
 	k.mv_size = keysize;
 
