@@ -276,6 +276,11 @@ enum ndb_meta_key {
 // last pass is indexed once this many notes are waiting, or the oldest has
 // waited this long, or the writer is shutting down. One pass covers at most
 // NDB_FULLTEXT_PASS_MAX notes; the rest wait for the next.
+//
+// Each pass is a commit of its own, so only notes with text to index start
+// the clock. The others are passed over by the next pass that has text to
+// index, or once NDB_FULLTEXT_DEFER_MAX of them have piled up, which keeps
+// the gap a pass has to walk short.
 #define NDB_FULLTEXT_DEFER_MS   100
 #define NDB_FULLTEXT_DEFER_MAX  1024
 #define NDB_FULLTEXT_PASS_MAX   4096
@@ -8708,12 +8713,13 @@ static void *ndb_writer_thread(void *data)
 	MDB_txn *mdb_txn = NULL;
 	ndb_txn_from_mdb(&txn, writer->lmdb, mdb_txn);
 
-	// grain fork: deferred fulltext. ft_pending counts notes written since
-	// the last pass, ft_since is when the first of them was. The first pass
+	// grain fork: deferred fulltext. ft_pending counts notes with text to
+	// index written since the last pass, ft_since is when the first of them
+	// was, and ft_skipped counts the notes without any. The first pass
 	// catches up on anything a crash left unindexed.
 	int defer_ft = ndb_flag_set(writer->ndb_flags, NDB_FLAG_DEFER_FULLTEXT) &&
 		       !ndb_flag_set(writer->ndb_flags, NDB_FLAG_NO_FULLTEXT);
-	int ft_pending = 0;
+	int ft_pending = 0, ft_skipped = 0;
 	uint64_t ft_since = 0, ft_now;
 	if (defer_ft && ndb_writer_index_fulltext(writer)) {
 		ft_pending = 1;
@@ -8735,6 +8741,7 @@ static void *ndb_writer_thread(void *data)
 				} else {
 					ft_pending = 0;
 				}
+				ft_skipped = 0;
 				continue;
 			}
 			popped = prot_queue_pop_all_timeout(&writer->inbox, msgs,
@@ -8892,9 +8899,18 @@ static void *ndb_writer_thread(void *data)
 							 num_notes);
 				// update subscriptions
 				if (defer_ft && num_notes > 0) {
-					if (ft_pending == 0)
+					int texts = 0;
+					for (i = 0; i < num_notes; i++) {
+						if (ndb_kind_is_fulltext(writer->lmdb,
+								ndb_note_kind(written_notes[i].note->note)))
+							texts++;
+					}
+					ft_skipped += num_notes - texts;
+					if (texts == 0 && ft_skipped >= NDB_FULLTEXT_DEFER_MAX)
+						texts = 1;
+					if (ft_pending == 0 && texts > 0)
 						ft_since = ndb_now_ms();
-					ft_pending += num_notes;
+					ft_pending += texts;
 				}
 			}
 			ndb_writer_bump_commit(writer);
